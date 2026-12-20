@@ -1,5 +1,22 @@
 'use strict';
 
+// Only allow same-origin http(s) redirect targets. Returns null for
+// external or non-http(s) URLs (e.g. javascript:) so callers can fall back.
+const wwa_safe_redirect_url = (value) => {
+    if (!value) {
+        return null;
+    }
+    try {
+        const url = new URL(value, window.location.origin);
+        if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin === window.location.origin) {
+            return url.pathname + url.search + url.hash;
+        }
+    } catch (e) {
+        // Malformed URL: fall through to null.
+    }
+    return null;
+};
+
 // Send an AJAX request and get the response
 const wwa_ajax = function () {
     let xmlHttpReq = new XMLHttpRequest();
@@ -241,21 +258,16 @@ function wwa_auth() {
                             wwa_enable_buttons();
                             wwa_dom('wwa-user-name', (dom) => { dom.readOnly = false }, 'class');
                             button_dom.parentNode.previousElementSibling.innerHTML = wwa_php_vars.i18n_6;
-                            if (document.querySelectorAll('p.login-submit input[name="redirect_to"]').length > 0) {
-                                setTimeout(() => {
-                                    window.location.href = document.querySelectorAll('p.login-submit input[name="redirect_to"]')[0].value;
-                                }, 200);
-                            } else {
-                                if (document.getElementsByClassName('wwa-redirect-to').length > 0) {
-                                    setTimeout(() => {
-                                        window.location.href = document.getElementsByClassName('wwa-redirect-to')[0].value;
-                                    }, 200);
+                            const redirectInput = document.querySelector('p.login-submit input[name="redirect_to"]')
+                                || document.querySelector('.wwa-redirect-to');
+                            const redirectTo = redirectInput ? wwa_safe_redirect_url(redirectInput.value) : null;
+                            setTimeout(() => {
+                                if (redirectTo) {
+                                    window.location.href = redirectTo;
                                 } else {
-                                    setTimeout(() => {
-                                        window.location.reload();
-                                    }, 200);
+                                    window.location.reload();
                                 }
-                            }
+                            }, 200);
                         } else {
                             wwa_enable_buttons();
                             if (wwa_php_vars.usernameless === 'true' && wwa_username === '') {

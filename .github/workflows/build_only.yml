@@ -3,6 +3,9 @@ name: Build Only
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
 
