@@ -9,7 +9,7 @@ const wwa_safe_redirect_url = (value) => {
     try {
         const url = new URL(value, window.location.origin);
         if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin === window.location.origin) {
-            return url.pathname + url.search + url.hash;
+            return encodeURI(url.pathname + url.search + url.hash);
         }
     } catch (e) {
         // Malformed URL: fall through to null.
