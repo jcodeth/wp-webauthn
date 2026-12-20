@@ -28,19 +28,93 @@ use Cose\Algorithm\Manager as CoseAlgorithmManager;
 use Cose\Algorithm\Signature\ECDSA\ES256;
 use Cose\Algorithm\Signature\ECDSA\ES384;
 use Cose\Algorithm\Signature\ECDSA\ES512;
-use Cose\Algorithm\Signature\EdDSA\Ed25519;
 use Cose\Algorithm\Signature\RSA\PS256;
 use Cose\Algorithm\Signature\RSA\RS256;
 use Cose\Algorithm\Signature\RSA\RS384;
 use Cose\Algorithm\Signature\RSA\RS512;
 use Cose\Algorithms;
+use Cose\Algorithm\KeyRestrictionAware;
+use Cose\Algorithm\KeyRestrictionEnforcement;
+use Cose\Algorithm\Signature\Signature;
+use Cose\Key\Key;
+use Cose\Key\OkpKey;
+
+
+// Ed25519 verification via sodium when available, OpenSSL otherwise, so the
+// sodium extension is not required. (cose-lib's Ed25519 implementation throws
+// when sodium is missing, which would break every ceremony on such builds;
+// ext-openssl is already required. Some PHP/OpenSSL builds cannot verify
+// Ed25519 through openssl_verify(), hence sodium is preferred when present.)
+class WwaEd25519OpenSsl implements Signature, KeyRestrictionAware {
+    use KeyRestrictionEnforcement;
+
+    public static function identifier(): int {
+        return Algorithms::COSE_ALGORITHM_EDDSA;
+    }
+
+    public function sign(string $data, Key $key): string {
+        throw new \LogicException('Signing is not supported on the server side.');
+    }
+
+    public function verify(string $data, Key $key, string $signature): bool {
+        $this->checkKeyRestrictions($key, Key::OP_VERIFY);
+        try {
+            $okp = OkpKey::create($key->getData());
+        } catch(\Throwable $e) {
+            throw new \InvalidArgumentException('Invalid OKP key', 0, $e);
+        }
+        if($okp->curveId() !== OkpKey::CURVE_ED25519){
+            throw new \InvalidArgumentException('Unsupported curve');
+        }
+        if(strlen($signature) !== 64 || strlen($okp->x()) !== 32){
+            return false;
+        }
+        return wwa_ed25519_verify($data, $signature, $okp->x(), true);
+    }
+}
+
+function wwa_ed25519_verify(string $data, string $signature, string $public_key, bool $log_failure = false): bool {
+    if(function_exists('sodium_crypto_sign_verify_detached')){
+        return sodium_crypto_sign_verify_detached($signature, $data, $public_key);
+    }
+    // SubjectPublicKeyInfo DER prefix for Ed25519 (OID 1.3.101.112)
+    $der = hex2bin('302a300506032b6570032100').$public_key;
+    $pem = "-----BEGIN PUBLIC KEY-----\n".chunk_split(base64_encode($der), 64, "\n")."-----END PUBLIC KEY-----\n";
+    $result = openssl_verify($data, $signature, $pem, 0);
+    if($result === -1 || $result === false){
+        if($log_failure){
+            error_log('WP-WebAuthn: Ed25519 openssl_verify failed: '.(openssl_error_string() ?: 'unknown error'));
+        }
+        return false;
+    }
+    return $result === 1;
+}
+
+// Whether this server can actually verify Ed25519 signatures. Some
+// PHP/OpenSSL builds cannot, and without sodium an EdDSA credential would
+// register fine (attestation "none" needs no verification) but never log in,
+// so registration only offers EdDSA when this self-test passes.
+function wwa_ed25519_verify_available(): bool {
+    static $available = null;
+    if($available === null){
+        // RFC 8032 test vector 1: empty message
+        $public_key = hex2bin('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a');
+        $signature = hex2bin('e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b');
+        try {
+            $available = wwa_ed25519_verify('', $signature, $public_key);
+        } catch(\Throwable $e) {
+            $available = false;
+        }
+    }
+    return $available;
+}
 
 // --- webauthn-lib 5.x wiring (PHP 8.5+) ---
 function wwa_webauthn_algorithm_manager(): CoseAlgorithmManager {
     return CoseAlgorithmManager::create()->add(
         ES256::create(), ES384::create(), ES512::create(),
         RS256::create(), RS384::create(), RS512::create(), PS256::create(),
-        Ed25519::create()
+        new WwaEd25519OpenSsl()
     );
 }
 function wwa_webauthn_attestation_manager(): AttestationStatementSupportManager {
@@ -554,11 +628,16 @@ function wwa_ajax_create(){
             $rpEntity,
             $userEntity,
             random_bytes(32),
-            array(
-                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES256),
-                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES384),
-                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_RS256),
-                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_EDDSA),
+            // EdDSA is only offered when this server can verify it.
+            array_merge(
+                array(
+                    PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES256),
+                    PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES384),
+                    PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_RS256),
+                ),
+                wwa_ed25519_verify_available()
+                    ? array(PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_EDDSA))
+                    : array()
             ),
             $authenticatorSelectionCriteria,
             PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
