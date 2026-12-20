@@ -4,6 +4,6 @@ if (!defined('ABSPATH')) {
 }
 
 $wwa_version = array(
-    'version' => '1.4.1',
+    'version' => '1.5.0',
     'commit' => 'f5955ea'
 );

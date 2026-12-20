@@ -3,7 +3,8 @@
 Plugin Name: WP-WebAuthn
 Plugin URI: https://flyhigher.top
 Description: WP-WebAuthn allows you to safely login to your WordPress site without password.
-Version: 1.4.1
+Version: 1.5.0
+Requires PHP: 8.5
 Author: Axton
 Author URI: https://axton.cc
 License: GPLv3

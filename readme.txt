@@ -4,8 +4,8 @@ Donate link: https://flyhigher.top/about
 Tags: webauthn, passkey, login, security, fido, password, faceid
 Requires at least: 5.0
 Tested up to: 6.9
-Stable tag: 1.4.1
-Requires PHP: 7.4
+Stable tag: 1.5.0
+Requires PHP: 8.5
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -81,6 +81,11 @@ To use FaceID or TouchID, you need to use iOS/iPadOS 14+.
 5. Profile
 
 == Changelog ==
+
+= 1.5.0 =
+* Security: Require PHP 8.5+; update web-auth/webauthn-lib to 5.3.x and drop the unmaintained web-token/jwt-* 2.x dependencies (CVE-2026-137580, CVE-2026-137581, CVE-2026-137582)
+* Security: Bound client payload size before decoding; stop logging full authenticator responses
+* Change: Store ceremony options as JSON instead of PHP-serialized objects
 
 = 1.4.1 =
 Fix: Error when saving settings

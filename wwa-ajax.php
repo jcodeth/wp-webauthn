@@ -4,21 +4,183 @@ if (!defined('ABSPATH')) {
 }
 
 require_once('wp-webauthn-vendor/autoload.php');
-use Webauthn\Server;
+use Webauthn\AuthenticatorAssertionResponseValidator;
+use Webauthn\AuthenticatorAttestationResponseValidator;
+use Webauthn\AuthenticatorSelectionCriteria;
+use Webauthn\AttestationStatement\AndroidKeyAttestationStatementSupport;
+use Webauthn\AttestationStatement\AppleAttestationStatementSupport;
+use Webauthn\AttestationStatement\AttestationStatementSupportManager;
+use Webauthn\AttestationStatement\FidoU2FAttestationStatementSupport;
+use Webauthn\AttestationStatement\NoneAttestationStatementSupport;
+use Webauthn\AttestationStatement\PackedAttestationStatementSupport;
+use Webauthn\AttestationStatement\TPMAttestationStatementSupport;
+use Webauthn\CeremonyStep\CeremonyStepManagerFactory;
+use Webauthn\CredentialRecord;
+use Webauthn\Denormalizer\WebauthnSerializerFactory;
+use Webauthn\PublicKeyCredential;
+use Webauthn\PublicKeyCredentialCreationOptions;
+use Webauthn\PublicKeyCredentialDescriptor;
+use Webauthn\PublicKeyCredentialParameters;
+use Webauthn\PublicKeyCredentialRequestOptions;
 use Webauthn\PublicKeyCredentialRpEntity;
 use Webauthn\PublicKeyCredentialUserEntity;
-use Webauthn\PublicKeyCredentialCreationOptions;
-use Webauthn\PublicKeyCredentialSourceRepository as PublicKeyCredentialSourceRepositoryInterface;
-use Webauthn\PublicKeyCredentialSource;
-use Webauthn\AuthenticatorSelectionCriteria;
-use Webauthn\PublicKeyCredentialDescriptor;
-use Nyholm\Psr7\Factory\Psr17Factory;
-use Nyholm\Psr7Server\ServerRequestCreator;
+use Cose\Algorithm\Manager as CoseAlgorithmManager;
+use Cose\Algorithm\Signature\ECDSA\ES256;
+use Cose\Algorithm\Signature\ECDSA\ES384;
+use Cose\Algorithm\Signature\ECDSA\ES512;
+use Cose\Algorithm\Signature\EdDSA\Ed25519;
+use Cose\Algorithm\Signature\RSA\PS256;
+use Cose\Algorithm\Signature\RSA\RS256;
+use Cose\Algorithm\Signature\RSA\RS384;
+use Cose\Algorithm\Signature\RSA\RS512;
+use Cose\Algorithms;
 
-class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRepositoryInterface {
+// --- webauthn-lib 5.x wiring (PHP 8.5+) ---
+function wwa_webauthn_algorithm_manager(): CoseAlgorithmManager {
+    return CoseAlgorithmManager::create()->add(
+        ES256::create(), ES384::create(), ES512::create(),
+        RS256::create(), RS384::create(), RS512::create(), PS256::create(),
+        Ed25519::create()
+    );
+}
+function wwa_webauthn_attestation_manager(): AttestationStatementSupportManager {
+    return new AttestationStatementSupportManager(array(
+        new NoneAttestationStatementSupport(),
+        new PackedAttestationStatementSupport(wwa_webauthn_algorithm_manager()),
+        new FidoU2FAttestationStatementSupport(),
+        new AppleAttestationStatementSupport(),
+        new AndroidKeyAttestationStatementSupport(),
+        new TPMAttestationStatementSupport(),
+    ));
+}
+function wwa_webauthn_serializer() {
+    static $serializer = null;
+    if($serializer === null){
+        $serializer = (new WebauthnSerializerFactory(wwa_webauthn_attestation_manager()))->create();
+    }
+    return $serializer;
+}
+function wwa_webauthn_ceremony_factory(): CeremonyStepManagerFactory {
+    $factory = new CeremonyStepManagerFactory();
+    $factory->setAlgorithmManager(wwa_webauthn_algorithm_manager());
+    $factory->setAttestationStatementSupportManager(wwa_webauthn_attestation_manager());
+    $domain = (string) wwa_get_option('website_domain');
+    $origins = array('https://'.$domain);
+    $ror = wwa_get_option('ror_origins');
+    if(is_string($ror) && trim($ror) !== ''){
+        foreach(preg_split('/\r\n|\r|\n/', $ror) as $origin){
+            $origin = trim($origin);
+            if($origin !== ''){ $origins[] = $origin; }
+        }
+    }
+    if($domain === 'localhost' || $domain === '127.0.0.1'){
+        $origins[] = 'http://'.$domain;
+    }
+    $factory->setAllowedOrigins(array_values(array_unique($origins)), true);
+    return $factory;
+}
+function wwa_credential_record_from_json(?string $json): ?CredentialRecord {
+    if($json === null || $json === ''){ return null; }
+    try {
+        $record = wwa_webauthn_serializer()->deserialize($json, CredentialRecord::class, 'json');
+        return $record instanceof CredentialRecord ? $record : null;
+    } catch(\Throwable $e) {
+        return null;
+    }
+}
+// Reject oversized client payloads before any decoding (DoS bound).
+function wwa_check_client_data_size($res_id, $client_id): void {
+    if(isset($_POST['data']) && is_string($_POST['data']) && strlen($_POST['data']) > 131072){
+        wwa_add_log($res_id, 'client data too large, exit');
+        wwa_wp_die('Bad Request.', $client_id);
+    }
+}
+
+
+// Validate the client payload once, at the boundary. Returns
+// ['json' => string, 'data' => array, 'raw_id' => string, 'user_handle' => ?string]
+// or null when the payload is malformed.
+// The bundled JS encodes binary fields with standard base64 (btoa), while
+// webauthn-lib 5.x denormalizers require base64url. Accept both on input and
+// normalize to base64url before handing the JSON to the serializer.
+function wwa_b64_decode_flexible(string $value): string|false {
+    return base64_decode(strtr($value, '-_', '+/'), true);
+}
+
+function wwa_b64url_encode(string $binary): string {
+    return rtrim(strtr(base64_encode($binary), '+/', '-_'), '=');
+}
+
+function wwa_parse_client_data(string $kind): ?array {
+    if(!isset($_POST['data']) || !is_string($_POST['data'])){
+        return null;
+    }
+    $encoded = wp_unslash($_POST['data']);
+    if(strlen($encoded) > 131072 || preg_match('/^[A-Za-z0-9+\/=]+$/', $encoded) !== 1){
+        return null;
+    }
+    $json = base64_decode($encoded, true);
+    if($json === false || strlen($json) > 65536){
+        return null;
+    }
+    $data = json_decode($json, true, 16);
+    if(!is_array($data) || !isset($data['rawId']) || !is_string($data['rawId'])
+       || !isset($data['response']) || !is_array($data['response'])){
+        return null;
+    }
+    if(isset($data['type']) && $data['type'] !== 'public-key'){
+        return null;
+    }
+    $raw_id = wwa_b64_decode_flexible($data['rawId']);
+    if($raw_id === false || strlen($raw_id) < 1 || strlen($raw_id) > 1023){
+        return null;
+    }
+    $fields = $kind === 'attestation'
+        ? array('clientDataJSON', 'attestationObject')
+        : array('authenticatorData', 'clientDataJSON', 'signature');
+    foreach($fields as $field){
+        if(!isset($data['response'][$field]) || !is_string($data['response'][$field])){
+            return null;
+        }
+        $decoded = wwa_b64_decode_flexible($data['response'][$field]);
+        if($decoded === false || strlen($decoded) > 65536){
+            return null;
+        }
+    }
+    $user_handle = null;
+    if(isset($data['response']['userHandle'])){
+        if(!is_string($data['response']['userHandle'])){
+            return null;
+        }
+        $user_handle = wwa_b64_decode_flexible($data['response']['userHandle']);
+        if($user_handle === false || strlen($user_handle) > 64){
+            return null;
+        }
+    }
+    $data['rawId'] = wwa_b64url_encode($raw_id);
+    if(isset($data['id']) && is_string($data['id'])){
+        $id = wwa_b64_decode_flexible($data['id']);
+        if($id !== false){
+            $data['id'] = wwa_b64url_encode($id);
+        }
+    }
+    foreach($fields as $field){
+        $data['response'][$field] = wwa_b64url_encode(wwa_b64_decode_flexible($data['response'][$field]));
+    }
+    if($user_handle !== null){
+        $data['response']['userHandle'] = wwa_b64url_encode($user_handle);
+    }
+    $normalized_json = wp_json_encode($data);
+    if($normalized_json === false){
+        return null;
+    }
+    return array('json' => $normalized_json, 'data' => $data, 'raw_id' => $raw_id, 'user_handle' => $user_handle);
+}
+
+class PublicKeyCredentialSourceRepository {
     private $registration_context = null;
 
-    public function findOneByCredentialId(string $publicKeyCredentialId): ?PublicKeyCredentialSource {
+    public function findOneByCredentialId(string $publicKeyCredentialId): ?CredentialRecord {
         global $wpdb;
         $key = base64_encode($publicKeyCredentialId);
 
@@ -27,15 +189,7 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
             $key
         ));
         if($row !== null){
-            $decoded = json_decode($row->credential_source, true);
-            if(is_array($decoded)){
-                try {
-                    return PublicKeyCredentialSource::createFromArray($decoded);
-                } catch(\Throwable $e) {
-                    return null;
-                }
-            }
-            return null;
+            return wwa_credential_record_from_json($row->credential_source);
         }
 
         if(!get_option('wwa_credentials_migrated')){
@@ -43,11 +197,7 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
             if(isset($old['user_credentials'])){
                 $data = json_decode($old['user_credentials'], true);
                 if(is_array($data) && isset($data[$key]) && is_array($data[$key])){
-                    try {
-                        return PublicKeyCredentialSource::createFromArray($data[$key]);
-                    } catch(\Throwable $e) {
-                        return null;
-                    }
+                    return wwa_credential_record_from_json(wp_json_encode($data[$key]));
                 }
             }
         }
@@ -96,22 +246,15 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
         ));
         $sources = [];
         foreach($rows as $row){
-            $decoded = json_decode($row->credential_source, true);
-            if(!is_array($decoded)){
-                continue;
-            }
-            try {
-                $sources[] = PublicKeyCredentialSource::createFromArray($decoded);
-            } catch(\Throwable $e) {
-                continue;
-            }
+            $record = wwa_credential_record_from_json($row->credential_source);
+            if($record !== null){ $sources[] = $record; }
         }
         return $sources;
     }
 
     public function findAllForUserEntity(PublicKeyCredentialUserEntity $publicKeyCredentialUserEntity): array {
         global $wpdb;
-        $handle = $publicKeyCredentialUserEntity->getId();
+        $handle = $publicKeyCredentialUserEntity->id;
 
         $wp_user_id = $wpdb->get_var($wpdb->prepare(
             "SELECT user_id FROM {$wpdb->usermeta} WHERE meta_key = 'wwa_user_handle' AND meta_value = %s LIMIT 1",
@@ -127,15 +270,8 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
         ));
         $sources = [];
         foreach($rows as $row){
-            $decoded = json_decode($row->credential_source, true);
-            if(!is_array($decoded)){
-                continue;
-            }
-            try {
-                $sources[] = PublicKeyCredentialSource::createFromArray($decoded);
-            } catch(\Throwable $e) {
-                continue;
-            }
+            $record = wwa_credential_record_from_json($row->credential_source);
+            if($record !== null){ $sources[] = $record; }
         }
         return $sources;
     }
@@ -149,15 +285,8 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
         ));
         $sources = [];
         foreach($rows as $row){
-            $decoded = json_decode($row->credential_source, true);
-            if(!is_array($decoded)){
-                continue;
-            }
-            try {
-                $sources[] = PublicKeyCredentialSource::createFromArray($decoded);
-            } catch(\Throwable $e) {
-                continue;
-            }
+            $record = wwa_credential_record_from_json($row->credential_source);
+            if($record !== null){ $sources[] = $record; }
         }
         return $sources;
     }
@@ -166,9 +295,13 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
         $this->registration_context = compact('user_id', 'name', 'type', 'usernameless');
     }
 
-    public function saveCredentialSource(PublicKeyCredentialSource $publicKeyCredentialSource): void {
+    public function saveCredentialSource(CredentialRecord $publicKeyCredentialSource): bool {
         global $wpdb;
-        $cred_id = base64_encode($publicKeyCredentialSource->getPublicKeyCredentialId());
+        $cred_id = base64_encode($publicKeyCredentialSource->publicKeyCredentialId);
+        $serialized = wwa_webauthn_serializer()->serialize($publicKeyCredentialSource, 'json');
+        if(wwa_credential_record_from_json($serialized) === null){
+            return false;
+        }
 
         $exists = $wpdb->get_var($wpdb->prepare(
             "SELECT COUNT(*) FROM {$wpdb->wwa_credentials} WHERE credential_id = %s",
@@ -176,25 +309,25 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
         ));
 
         if($exists > 0){
-            $wpdb->update(
+            $result = $wpdb->update(
                 $wpdb->wwa_credentials,
-                array('credential_source' => wp_json_encode($publicKeyCredentialSource)),
+                array('credential_source' => $serialized),
                 array('credential_id' => $cred_id)
             );
-            return;
+            return $result !== false;
         }
 
         if($this->registration_context === null){
-            return;
+            return false;
         }
 
         $ctx = $this->registration_context;
-        $wpdb->insert($wpdb->wwa_credentials, array(
+        $result = $wpdb->insert($wpdb->wwa_credentials, array(
             'credential_id' => $cred_id,
             'user_id' => $ctx['user_id'],
             'registered_blog_id' => get_current_blog_id(),
-            'credential_source' => wp_json_encode($publicKeyCredentialSource),
-            'user_handle' => $publicKeyCredentialSource->getUserHandle(),
+            'credential_source' => $serialized,
+            'user_handle' => $publicKeyCredentialSource->userHandle,
             'human_name' => base64_encode(sanitize_text_field($ctx['name'])),
             'authenticator_type' => sanitize_text_field($ctx['type']),
             'usernameless' => $ctx['usernameless'] ? 1 : 0,
@@ -202,6 +335,7 @@ class PublicKeyCredentialSourceRepository implements PublicKeyCredentialSourceRe
             'last_used' => '-',
         ));
         $this->registration_context = null;
+        return $result !== false;
     }
 
     public function updateCredentialLastUsed(string $publicKeyCredentialId): void {
@@ -341,14 +475,6 @@ function wwa_ajax_create(){
             wwa_get_option("website_name"),
             wwa_get_option("website_domain")
         );
-        $publicKeyCredentialSourceRepository = new PublicKeyCredentialSourceRepository();
-
-        $server = new Server(
-            $rpEntity,
-            $publicKeyCredentialSourceRepository,
-            null
-        );
-
         wwa_add_log($res_id, "ajax_create: user => \"".$user_info->user_login."\"");
 
         // Get user ID or create one
@@ -384,11 +510,11 @@ function wwa_ajax_create(){
         $credentialSources = $credentialSourceRepository->findAllForUserEntityByUserId($user_info->ID);
 
         // Convert the Credential Sources into Public Key Credential Descriptors for excluding
-        $excludeCredentials = array_map(function (PublicKeyCredentialSource $credential) {
+        $excludeCredentials = array_map(function (CredentialRecord $credential) {
             return $credential->getPublicKeyCredentialDescriptor();
         }, $credentialSources);
 
-        wwa_add_log($res_id, "ajax_create: excludeCredentials => ".wp_json_encode($excludeCredentials));
+        wwa_add_log($res_id, "ajax_create: excludeCredentials => ".wwa_webauthn_serializer()->serialize($excludeCredentials, 'json'));
 
         // Set authenticator type
         if($wwa_get["type"] === "platform"){
@@ -419,24 +545,33 @@ function wwa_ajax_create(){
         // Create authenticator selection
         $authenticatorSelectionCriteria = new AuthenticatorSelectionCriteria(
             $authenticator_type,
-            $resident_key,
-            $user_verification
+            $user_verification,
+            $resident_key ? AuthenticatorSelectionCriteria::RESIDENT_KEY_REQUIREMENT_REQUIRED
+                          : AuthenticatorSelectionCriteria::RESIDENT_KEY_REQUIREMENT_DISCOURAGED
         );
 
-        // Create a creation challenge
-        $publicKeyCredentialCreationOptions = $server->generatePublicKeyCredentialCreationOptions(
+        $publicKeyCredentialCreationOptions = PublicKeyCredentialCreationOptions::create(
+            $rpEntity,
             $userEntity,
+            random_bytes(32),
+            array(
+                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES256),
+                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES384),
+                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_RS256),
+                PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_EDDSA),
+            ),
+            $authenticatorSelectionCriteria,
             PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
             $excludeCredentials,
-            $authenticatorSelectionCriteria
+            60000
         );
 
-        // Save for future use
-        wwa_set_temp_val("pkcco", base64_encode(serialize($publicKeyCredentialCreationOptions)), $client_id);
+        // Save for future use (JSON, no PHP object serialization)
+        wwa_set_temp_val("pkcco", wwa_webauthn_serializer()->serialize($publicKeyCredentialCreationOptions, 'json'), $client_id);
         wwa_set_temp_val("bind_config", array("name" => $wwa_get["name"], "type" => $wwa_get["type"], "usernameless" => $resident_key), $client_id);
 
         header("Content-Type: application/json");
-        $publicKeyCredentialCreationOptions = json_decode(wp_json_encode($publicKeyCredentialCreationOptions), true);
+        $publicKeyCredentialCreationOptions = json_decode(wwa_webauthn_serializer()->serialize($publicKeyCredentialCreationOptions, 'json'), true);
         $publicKeyCredentialCreationOptions["clientID"] = $client_id;
         echo wp_json_encode($publicKeyCredentialCreationOptions);
         wwa_add_log($res_id, "ajax_create: Challenge sent");
@@ -465,6 +600,7 @@ function wwa_ajax_create_response(){
         wwa_init_new_options();
 
         wwa_add_log($res_id, "ajax_create_response: Client response received");
+        wwa_check_client_data_size($res_id, $client_id);
 
         if(!isset($_POST["clientid"])){
             wwa_add_log($res_id, "ajax_create_response: (ERROR)Missing parameters, exit");
@@ -495,7 +631,12 @@ function wwa_ajax_create_response(){
             $wwa_post["type"] = sanitize_text_field(wp_unslash($_POST["type"]));
             $wwa_post["usernameless"] = sanitize_text_field(wp_unslash($_POST["usernameless"]));
             wwa_add_log($res_id, "ajax_create_response: name => \"".$wwa_post["name"]."\", type => \"".$wwa_post["type"]."\", usernameless => \"".$wwa_post["usernameless"]."\"");
-            wwa_add_log($res_id, "ajax_create_response: data => ".sanitize_text_field(base64_decode(sanitize_text_field(wp_unslash($_POST["data"])))));
+            wwa_add_log($res_id, "ajax_create_response: data length => ".strlen((string) $_POST["data"]));
+            $client_data = wwa_parse_client_data('attestation');
+            if($client_data === null){
+                wwa_add_log($res_id, "ajax_create_response: (ERROR)Malformed client data, exit");
+                wwa_wp_die("Bad Request.", $client_id);
+            }
         }
 
         if(isset($_POST["user_id"])){
@@ -541,7 +682,7 @@ function wwa_ajax_create_response(){
         }
 
         // Check global unique credential ID
-        $credential_id = base64_decode(json_decode(base64_decode(sanitize_text_field(wp_unslash($_POST["data"]))), true)["rawId"]);
+        $credential_id = $client_data['raw_id'];
         $publicKeyCredentialSourceRepository = new PublicKeyCredentialSourceRepository();
         if($publicKeyCredentialSourceRepository->findOneMetaByCredentialId($credential_id) !== null){
             wwa_add_log($res_id, "ajax_create_response: (ERROR)Credential ID not unique, ID => \"".base64_encode($credential_id)."\" , exit");
@@ -550,47 +691,18 @@ function wwa_ajax_create_response(){
             wwa_add_log($res_id, "ajax_create_response: Credential ID unique check passed");
         }
 
-        $psr17Factory = new Psr17Factory();
-        $creator = new ServerRequestCreator(
-            $psr17Factory,
-            $psr17Factory,
-            $psr17Factory,
-            $psr17Factory
-        );
-
-        $serverRequest = $creator->fromGlobals();
-
-        $rpEntity = new PublicKeyCredentialRpEntity(
-            wwa_get_option("website_name"),
-            wwa_get_option("website_domain")
-        );
-
-        $server = new Server(
-            $rpEntity,
-            $publicKeyCredentialSourceRepository,
-            null
-        );
-
-        // Allow to bypass scheme verification when under localhost
-        $current_domain = wwa_get_option('website_domain');
-        if($current_domain === "localhost" || $current_domain === "127.0.0.1"){
-            $server->setSecuredRelyingPartyId([$current_domain]);
-            wwa_add_log($res_id, "ajax_create_response: Localhost, bypass HTTPS check");
-        }
-
         // Verify
         try {
-            $publicKeyCredentialSource = $server->loadAndCheckAttestationResponse(
-                base64_decode(sanitize_text_field(wp_unslash($_POST["data"]))),
-                unserialize(base64_decode($temp_val["pkcco"]), ['allowed_classes' => [
-                    Webauthn\PublicKeyCredentialCreationOptions::class,
-                    Webauthn\AuthenticationExtensions\AuthenticationExtensionsClientInputs::class,
-                    Webauthn\PublicKeyCredentialRpEntity::class,
-                    Webauthn\PublicKeyCredentialUserEntity::class,
-                    Webauthn\AuthenticatorSelectionCriteria::class,
-                ]]),
-                $serverRequest
+            $publicKeyCredential = wwa_webauthn_serializer()->deserialize(
+                $client_data['json'],
+                PublicKeyCredential::class, 'json'
             );
+            $creationOptions = wwa_webauthn_serializer()->deserialize(
+                $temp_val["pkcco"], PublicKeyCredentialCreationOptions::class, 'json'
+            );
+            $publicKeyCredentialSource = AuthenticatorAttestationResponseValidator::create(
+                wwa_webauthn_ceremony_factory()->creationCeremony()
+            )->check($publicKeyCredential->response, $creationOptions, (string) wwa_get_option('website_domain'));
 
             wwa_add_log($res_id, "ajax_create_response: Challenge verified");
 
@@ -601,7 +713,10 @@ function wwa_ajax_create_response(){
                 $wwa_post["type"],
                 $temp_val["bind_config"]["usernameless"]
             );
-            $publicKeyCredentialSourceRepository->saveCredentialSource($publicKeyCredentialSource);
+            if(!$publicKeyCredentialSourceRepository->saveCredentialSource($publicKeyCredentialSource)){
+                wwa_add_log($res_id, "ajax_create_response: (ERROR)Failed to save credential, exit");
+                wwa_wp_die("Something went wrong.", $client_id);
+            }
 
             if($temp_val["bind_config"]["usernameless"]){
                 wwa_add_log($res_id, "ajax_create_response: Authenticator added with usernameless authentication feature");
@@ -789,12 +904,6 @@ function wwa_ajax_auth_start(){
             wwa_get_option("website_domain")
         );
 
-        $server = new Server(
-            $rpEntity,
-            $credentialSourceRepository,
-            null
-        );
-
         if($usernameless_flag){
             // Usernameless authentication, return empty allowed credentials list
             wwa_add_log($res_id, "ajax_auth: Usernameless authentication, allowedCredentials => []");
@@ -842,11 +951,11 @@ function wwa_ajax_auth_start(){
             }
 
             // Convert the Credential Sources into Public Key Credential Descriptors for excluding
-            $allowedCredentials = array_map(function(PublicKeyCredentialSource $credential){
+            $allowedCredentials = array_map(function(CredentialRecord $credential){
                 return $credential->getPublicKeyCredentialDescriptor();
             }, $credentialSources);
 
-            wwa_add_log($res_id, "ajax_auth: allowedCredentials => ".wp_json_encode($allowedCredentials));
+            wwa_add_log($res_id, "ajax_auth: allowedCredentials => ".wwa_webauthn_serializer()->serialize($allowedCredentials, 'json'));
         }
 
         // Set user verification
@@ -863,28 +972,30 @@ function wwa_ajax_auth_start(){
             $user_verification = AuthenticatorSelectionCriteria::USER_VERIFICATION_REQUIREMENT_REQUIRED;
         }
 
-        // Create a auth challenge
-        $publicKeyCredentialRequestOptions = $server->generatePublicKeyCredentialRequestOptions(
+        $publicKeyCredentialRequestOptions = PublicKeyCredentialRequestOptions::create(
+            random_bytes(32),
+            (string) wwa_get_option("website_domain"),
+            $allowedCredentials,
             $user_verification,
-            $allowedCredentials
+            60000
         );
 
-        // Save for future use
-        wwa_set_temp_val("pkcco_auth", base64_encode(serialize($publicKeyCredentialRequestOptions)), $client_id);
+        // Save for future use (JSON, no PHP object serialization)
+        wwa_set_temp_val("pkcco_auth", wwa_webauthn_serializer()->serialize($publicKeyCredentialRequestOptions, 'json'), $client_id);
         wwa_set_temp_val("auth_type", $wwa_get["type"], $client_id);
         wwa_set_temp_val("user_exist", $user_exist, $client_id);
         if(!$usernameless_flag){
             wwa_set_temp_val("user_name_auth", $user_info->user_login, $client_id);
         }
-        wwa_set_temp_val("usernameless_auth", serialize($usernameless_flag), $client_id);
+        wwa_set_temp_val("usernameless_auth", $usernameless_flag ? "true" : "false", $client_id);
 
         // Save the user entity if is not logged in and not usernameless
         if(!($wwa_get["type"] === "test" && current_user_can("read")) && !$usernameless_flag){
-            wwa_set_temp_val("user_auth", serialize($userEntity), $client_id);
+            wwa_set_temp_val("user_auth", array("login" => $userEntity->name, "id" => $userEntity->id, "display" => $userEntity->displayName, "icon" => $userEntity->icon), $client_id);
         }
 
         header("Content-Type: application/json");
-        $publicKeyCredentialRequestOptions = json_decode(wp_json_encode($publicKeyCredentialRequestOptions), true);
+        $publicKeyCredentialRequestOptions = json_decode(wwa_webauthn_serializer()->serialize($publicKeyCredentialRequestOptions, 'json'), true);
         $publicKeyCredentialRequestOptions["clientID"] = $client_id;
         echo wp_json_encode($publicKeyCredentialRequestOptions);
         wwa_add_log($res_id, "ajax_auth: Challenge sent");
@@ -913,6 +1024,7 @@ function wwa_ajax_auth(){
 
         $is_conditional = isset($_POST['conditional']) && $_POST['conditional'] === 'true';
         wwa_add_log($res_id, "ajax_auth_response: Client response received" . ($is_conditional ? " (conditional)" : ""));
+        wwa_check_client_data_size($res_id, $client_id);
 
         if(!isset($_POST["clientid"])){
             wwa_add_log($res_id, "ajax_auth_response: (ERROR)Missing parameters, exit");
@@ -936,6 +1048,11 @@ function wwa_ajax_auth(){
             $wwa_post = array();
             $wwa_post["type"] = sanitize_text_field(wp_unslash($_POST["type"]));
             $wwa_post["remember"] = sanitize_text_field(wp_unslash($_POST["remember"]));
+            $client_data = wwa_parse_client_data('assertion');
+            if($client_data === null){
+                wwa_add_log($res_id, "ajax_auth_response: (ERROR)Malformed client data, exit");
+                wwa_wp_die("Bad Request.", $client_id);
+            }
         }
 
         $temp_val = array(
@@ -967,7 +1084,7 @@ function wwa_ajax_auth(){
             wwa_wp_die("Bad request.", $client_id);
         }
 
-        $temp_val["usernameless_auth"] = unserialize($temp_val["usernameless_auth"], ['allowed_classes' => false]);
+        $temp_val["usernameless_auth"] = ($temp_val["usernameless_auth"] === "true");
 
         if($temp_val["usernameless_auth"] === false && $temp_val["user_name_auth"] === false){
             wwa_add_log($res_id, "ajax_auth_response: (ERROR)Username not found in transient, exit");
@@ -985,15 +1102,6 @@ function wwa_ajax_auth(){
 
         $usernameless_flag = $temp_val["usernameless_auth"];
 
-        $psr17Factory = new Psr17Factory();
-        $creator = new ServerRequestCreator(
-            $psr17Factory,
-            $psr17Factory,
-            $psr17Factory,
-            $psr17Factory
-        );
-
-        $serverRequest = $creator->fromGlobals();
         $publicKeyCredentialSourceRepository = new PublicKeyCredentialSourceRepository();
 
         // If user entity is not saved, read from WordPress
@@ -1044,8 +1152,8 @@ function wwa_ajax_auth(){
             wwa_add_log($res_id, "ajax_auth_response: type => \"test\", user => \"".$user_info->user_login."\"");
         }else{
             if($usernameless_flag){
-                $data_array = json_decode(base64_decode(sanitize_text_field(wp_unslash($_POST["data"]))), true);
-                if(!isset($data_array["response"]["userHandle"]) || !isset($data_array["rawId"])){
+                $data_array = $client_data['data'];
+                if($client_data['user_handle'] === null){
                     wwa_add_log($res_id, "ajax_auth_response: (ERROR)Client data not correct, exit");
                     wwa_wp_die("Bad request.", $client_id);
                 }
@@ -1053,7 +1161,7 @@ function wwa_ajax_auth(){
                 wwa_add_log($res_id, "ajax_auth_response: type => \"".$wwa_post["type"]."\"");
                 wwa_add_log($res_id, "ajax_auth_response: Usernameless authentication, try to find user by credential_id => \"".sanitize_text_field($data_array["rawId"])."\"");
 
-                $credential_meta = $publicKeyCredentialSourceRepository->findOneMetaByCredentialId(base64_decode($data_array["rawId"]));
+                $credential_meta = $publicKeyCredentialSourceRepository->findOneMetaByCredentialId($client_data['raw_id']);
 
                 if($credential_meta !== null){
                     $allow_authenticator_type = wwa_get_option("allow_authenticator_type");
@@ -1067,7 +1175,7 @@ function wwa_ajax_auth(){
                         global $wpdb;
                         $cred_row = $wpdb->get_row($wpdb->prepare(
                             "SELECT user_id, user_handle FROM {$wpdb->wwa_credentials} WHERE credential_id = %s",
-                            base64_encode(base64_decode($data_array["rawId"]))
+                            base64_encode($client_data['raw_id'])
                         ));
 
                         $resolved_user_handle = null;
@@ -1096,7 +1204,7 @@ function wwa_ajax_auth(){
                             wwa_wp_die("Bad request.", $client_id);
                         }
 
-                        if($resolved_user_handle !== base64_decode($data_array["response"]["userHandle"])){
+                        if($resolved_user_handle !== $client_data['user_handle']){
                             wwa_add_log($res_id, "ajax_auth_response: (ERROR)userHandle not matched, exit");
                             wwa_wp_die("Bad request.", $client_id);
                         }
@@ -1129,51 +1237,42 @@ function wwa_ajax_auth(){
                 }
             }else{
                 wwa_add_log($res_id, "ajax_auth_response: type => \"auth\", user => \"".$temp_val["user_name_auth"]."\"");
-                $userEntity = unserialize($temp_val["user_auth"], ['allowed_classes' => [
-                    Webauthn\PublicKeyCredentialUserEntity::class,
-                ]]);
+                $saved_user = $temp_val["user_auth"];
+                $userEntity = new PublicKeyCredentialUserEntity(
+                    $saved_user["login"], $saved_user["id"], $saved_user["display"], $saved_user["icon"] ?? null
+                );
             }
         }
 
-        $decoded_data = base64_decode(sanitize_text_field(wp_unslash($_POST["data"])));
-        wwa_add_log($res_id, "ajax_auth_response: data => ".sanitize_text_field($decoded_data));
+        $decoded_data = $client_data['json'];
+        wwa_add_log($res_id, "ajax_auth_response: data length => ".strlen($decoded_data));
 
         if($temp_val["user_exist"]){
-            $rpEntity = new PublicKeyCredentialRpEntity(
-                wwa_get_option("website_name"),
-                wwa_get_option("website_domain")
-            );
-
-            $server = new Server(
-                $rpEntity,
-                $publicKeyCredentialSourceRepository,
-                null
-            );
-
-            // Allow to bypass scheme verification when under localhost
-            $current_domain = wwa_get_option("website_domain");
-            if($current_domain === "localhost" || $current_domain === "127.0.0.1"){
-                $server->setSecuredRelyingPartyId([$current_domain]);
-                wwa_add_log($res_id, "ajax_auth_response: Localhost, bypass HTTPS check");
-            }
-
             // Verify
             try {
-                $server->loadAndCheckAssertionResponse(
-                    $decoded_data,
-                    unserialize(base64_decode($temp_val["pkcco_auth"]), ['allowed_classes' => [
-                        Webauthn\PublicKeyCredentialRequestOptions::class,
-                        Webauthn\AuthenticationExtensions\AuthenticationExtensionsClientInputs::class,
-                        Webauthn\PublicKeyCredentialDescriptor::class,
-                    ]]),
-                    $userEntity,
-                    $serverRequest
+                $publicKeyCredential = wwa_webauthn_serializer()->deserialize(
+                    $decoded_data, PublicKeyCredential::class, 'json'
                 );
+                $credentialRecord = $publicKeyCredentialSourceRepository->findOneByCredentialId($publicKeyCredential->rawId);
+                if($credentialRecord === null){
+                    throw new \RuntimeException('Credential not found');
+                }
+                $requestOptions = wwa_webauthn_serializer()->deserialize(
+                    $temp_val["pkcco_auth"], PublicKeyCredentialRequestOptions::class, 'json'
+                );
+                $updatedRecord = AuthenticatorAssertionResponseValidator::create(
+                    wwa_webauthn_ceremony_factory()->requestCeremony()
+                )->check($credentialRecord, $publicKeyCredential->response, $requestOptions,
+                         (string) wwa_get_option('website_domain'), $userEntity->id);
+                // Persist updated signature counter / backup flags
+                if(!$publicKeyCredentialSourceRepository->saveCredentialSource($updatedRecord)){
+                    wwa_add_log($res_id, "ajax_auth_response: (WARNING)Failed to update credential counter");
+                }
 
                 wwa_add_log($res_id, "ajax_auth_response: Challenge verified");
 
                 // Success
-                $publicKeyCredentialSourceRepository->updateCredentialLastUsed(base64_decode(json_decode($decoded_data, true)["rawId"]));
+                $publicKeyCredentialSourceRepository->updateCredentialLastUsed($client_data['raw_id']);
                 if(!($wwa_post["type"] === "test" && current_user_can("read"))){
                     // Log user in
                     if (!is_user_logged_in()) {
