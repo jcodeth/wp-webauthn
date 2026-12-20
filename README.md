@@ -40,7 +40,7 @@ This plugin currently has *BETA* multisite support, if you find any issue in mul
 
 ## Installation
 
-**PHP extension gmp and mbstring is required.**
+**PHP extensions mbstring and openssl are required.**
 
 Just download the plugin from releases and install it, then you are done.
 

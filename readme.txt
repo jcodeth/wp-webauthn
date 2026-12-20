@@ -27,7 +27,7 @@ Please refer to the [documentation](http://doc.flyhigher.top/wp-webauthn) before
 
 This plugin currently has *BETA* multisite support, if you find any issue in multisite, feel free to [open an issue](https://github.com/yrccondor/wp-webauthn/issues/new) on GitHub.
 
-**PHP extensions gmp and mbstring are required.**
+**PHP extensions mbstring and openssl are required.**
 
 **WebAuthn requires HTTPS connection or `localhost` to function normally.**
 
@@ -45,7 +45,7 @@ When authenticating with WebAuthn, no private data will leave user's device and 
 
 == Installation ==
 
-Notice: PHP extensions gmp and mbstring are required.
+Notice: PHP extensions mbstring and openssl are required.
 
 1. Upload the plugin files to the `/wp-content/plugins/wp-webauthn` directory, or install the plugin through the WordPress plugins screen directly
 2. Activate the plugin through the 'Plugins' screen in WordPress
@@ -62,7 +62,7 @@ All translation files are hosted on [translate.wordpress.org](https://translate.
 
 = What should I do if the plugin could not work? =
 
-Make sure your are using HTTPS or host your site in `localhost`. Then check whether you have installed the gmp extension for PHP.
+Make sure your are using HTTPS or host your site in `localhost`. Then check whether you have installed the mbstring and openssl extensions for PHP.
 
 If you can't solve the problem, [open an issue](https://github.com/yrccondor/wp-webauthn/issues/new) on [GitHub](https://github.com/yrccondor/wp-webauthn) with plugin log.
 
