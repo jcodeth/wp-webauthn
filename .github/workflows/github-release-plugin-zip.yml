@@ -1,0 +1,102 @@
+name: Build plugin zip and attach to GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v1.5.0 (created automatically if it does not exist)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Check whether the tag exists
+      id: tagcheck
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" > /dev/null 2>&1; then
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - uses: actions/checkout@v5
+      if: steps.tagcheck.outputs.exists == 'true'
+      with:
+        ref: ${{ inputs.tag }}
+
+    - uses: actions/checkout@v5
+      if: steps.tagcheck.outputs.exists != 'true'
+
+    - name: Setup PHP version
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.5'
+      env:
+        update: true
+
+    - name: Get composer cache directory
+      id: composer-cache
+      run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+    - name: Cache dependencies
+      uses: actions/cache@v5
+      with:
+        path: ${{ steps.composer-cache.outputs.dir }}
+        key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+        restore-keys: ${{ runner.os }}-composer-
+
+    - name: Install dependencies
+      run: composer install --prefer-dist --no-progress --no-dev --optimize-autoloader
+
+    - name: Build plugin zip
+      id: package
+      env:
+        TAG: ${{ inputs.tag }}
+      run: |
+        version="${TAG#v}"
+        mkdir -p dist/wp-webauthn
+        rsync -a \
+          --exclude='/.git' \
+          --exclude='/.github' \
+          --exclude='/.wordpress-org' \
+          --exclude='/.gitattributes' \
+          --exclude='/.gitignore' \
+          --exclude='/.distignore' \
+          --exclude='/README' \
+          --exclude='/README.md' \
+          --exclude='/gutenberg-src' \
+          --exclude='/composer.json' \
+          --exclude='/composer.lock' \
+          --exclude='/changelog.txt' \
+          --exclude='/dist' \
+          --exclude='/languages/*.po' \
+          --exclude='/languages/template.pot' \
+          --exclude='wp-webauthn-vendor/**/*.md' \
+          --exclude='wp-webauthn-vendor/**/*.rst' \
+          --exclude='wp-webauthn-vendor/**/.github' \
+          ./ dist/wp-webauthn/
+        cd dist && zip -r "../wp-webauthn-${version}.zip" wp-webauthn
+        echo "zip=wp-webauthn-${version}.zip" >> "$GITHUB_OUTPUT"
+
+    - name: Create release if needed and upload the zip
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+        ZIP: ${{ steps.package.outputs.zip }}
+      run: |
+        if gh release view "$TAG" > /dev/null 2>&1; then
+          gh release upload "$TAG" "$ZIP" --clobber
+        elif [ "${{ steps.tagcheck.outputs.exists }}" = "true" ]; then
+          gh release create "$TAG" "$ZIP" --title "$TAG" --generate-notes
+        else
+          gh release create "$TAG" "$ZIP" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+        fi
