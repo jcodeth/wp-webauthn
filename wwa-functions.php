@@ -201,13 +201,13 @@ function wwa_login_js(){
         'i18n_3' => __('Hold on...', 'wp-webauthn'),
         'i18n_4' => __('Please proceed...', 'wp-webauthn'),
         'i18n_5' => __('Authenticating...', 'wp-webauthn'),
-        'i18n_6' => '<span class="wwa-success"><span class="dashicons dashicons-yes"></span> '.__('Authenticated', 'wp-webauthn').'</span>',
-        'i18n_7' => '<span class="wwa-failed"><span class="dashicons dashicons-no-alt"></span> '.__('Auth failed', 'wp-webauthn').'</span>',
+        'i18n_6' => '<span class="wwa-success"><span class="dashicons dashicons-yes"></span> '.esc_html__('Authenticated', 'wp-webauthn').'</span>',
+        'i18n_7' => '<span class="wwa-failed"><span class="dashicons dashicons-no-alt"></span> '.esc_html__('Auth failed', 'wp-webauthn').'</span>',
         'i18n_8' => __('It looks like your browser doesn\'t support WebAuthn, which means you may unable to login.', 'wp-webauthn'),
         'i18n_9' => __('Username', 'wp-webauthn'),
         'i18n_10' => __('Username or Email Address'),
         'i18n_11' => __('<strong>Error</strong>: The username field is empty.', 'wp-webauthn'),
-        'i18n_12' => '<span class="wwa-try-username">'.__('Try to enter the username', 'wp-webauthn').'</span>',
+        'i18n_12' => '<span class="wwa-try-username">'.esc_html__('Try to enter the username', 'wp-webauthn').'</span>',
         'i18n_13' => __('Password'),
         'i18n_14' => wwa_get_option('terminology') === 'webauthn' ? 'WebAuthn' : __('Passkey', 'wp-webauthn')
     ));
@@ -355,17 +355,36 @@ function wwa_no_authenticator_warning(){
 }
 add_action('admin_notices', 'wwa_no_authenticator_warning');
 
-// Load Gutenberg block assets
-function wwa_load_blocks(){
-  wp_enqueue_script(
+// Register Gutenberg blocks (editor script provides edit/save; save emits shortcodes)
+function wwa_register_blocks(){
+    wp_register_script(
         'wwa_block_js',
         plugins_url('blocks/blocks.build.js', __FILE__),
-        ['wp-blocks', 'wp-i18n', 'wp-element', 'wp-editor'],
+        array('wp-blocks', 'wp-i18n', 'wp-element', 'wp-block-editor', 'wp-components'),
+        get_option('wwa_version')['version'],
         true
-  );
-  wp_set_script_translations('wwa_block_js', 'wp-webauthn', plugin_dir_path(__FILE__).'blocks/languages');
+    );
+    wp_set_script_translations('wwa_block_js', 'wp-webauthn', plugin_dir_path(__FILE__).'blocks/languages');
+    $blocks = array(
+        'wp-webauthn/login' => array(
+            'traditional' => array('type' => 'boolean', 'default' => true),
+            'username' => array('type' => 'string', 'default' => ''),
+            'autoHide' => array('type' => 'boolean', 'default' => true),
+            'to' => array('type' => 'string', 'default' => ''),
+        ),
+        'wp-webauthn/register' => array('display' => array('type' => 'boolean', 'default' => true)),
+        'wp-webauthn/verify' => array('display' => array('type' => 'boolean', 'default' => true)),
+        'wp-webauthn/list' => array('display' => array('type' => 'boolean', 'default' => true)),
+    );
+    foreach($blocks as $name => $attributes){
+        register_block_type($name, array(
+            'api_version' => 3,
+            'editor_script' => 'wwa_block_js',
+            'attributes' => $attributes,
+        ));
+    }
 }
-add_action('enqueue_block_editor_assets', 'wwa_load_blocks');
+add_action('init', 'wwa_register_blocks');
 
 // Multi-language support
 function wwa_load_textdomain(){
@@ -376,7 +395,7 @@ add_action('init', 'wwa_load_textdomain');
 // Add meta links in plugin list page
 function wwa_settings_link($links_array, $plugin_file_name){
     if($plugin_file_name === 'wp-webauthn/wp-webauthn.php'){
-        $links_array[] = '<a href="options-general.php?page=wwa_admin">'.__('Settings', 'wp-webauthn').'</a>';
+        $links_array[] = '<a href="options-general.php?page=wwa_admin">'.esc_html__('Settings', 'wp-webauthn').'</a>';
     }
     return $links_array;
 }
@@ -384,7 +403,7 @@ add_filter('plugin_action_links', 'wwa_settings_link', 10, 2);
 
 function wwa_network_settings_link($links_array, $plugin_file_name){
     if($plugin_file_name === 'wp-webauthn/wp-webauthn.php'){
-        $links_array[] = '<a href="'.esc_url(network_admin_url('settings.php?page=wwa_network_admin')).'">'.__('Network Settings', 'wp-webauthn').'</a>';
+        $links_array[] = '<a href="'.esc_url(network_admin_url('settings.php?page=wwa_network_admin')).'">'.esc_html__('Network Settings', 'wp-webauthn').'</a>';
     }
     return $links_array;
 }
@@ -394,8 +413,8 @@ if(is_multisite()){
 
 function wwa_meta_link($links_array, $plugin_file_name){
     if($plugin_file_name === 'wp-webauthn/wp-webauthn.php'){
-        $links_array[] = '<a href="https://github.com/yrccondor/wp-webauthn">'.__('GitHub', 'wp-webauthn').'</a>';
-        $links_array[] = '<a href="https://doc.flyhigher.top/wp-webauthn">'.__('Documentation', 'wp-webauthn').'</a>';
+        $links_array[] = '<a href="https://github.com/yrccondor/wp-webauthn">'.esc_html__('GitHub', 'wp-webauthn').'</a>';
+        $links_array[] = '<a href="https://doc.flyhigher.top/wp-webauthn">'.esc_html__('Documentation', 'wp-webauthn').'</a>';
     }
     return $links_array;
 }
