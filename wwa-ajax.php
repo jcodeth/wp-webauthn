@@ -628,16 +628,17 @@ function wwa_ajax_create(){
             $rpEntity,
             $userEntity,
             random_bytes(32),
+            // Preference order: authenticators pick the first they support.
             // EdDSA is only offered when this server can verify it.
             array_merge(
+                wwa_ed25519_verify_available()
+                    ? array(PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_EDDSA))
+                    : array(),
                 array(
                     PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES256),
                     PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_ES384),
                     PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_RS256),
-                ),
-                wwa_ed25519_verify_available()
-                    ? array(PublicKeyCredentialParameters::createPk(Algorithms::COSE_ALGORITHM_EDDSA))
-                    : array()
+                )
             ),
             $authenticatorSelectionCriteria,
             PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
