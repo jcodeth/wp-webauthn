@@ -723,13 +723,13 @@ function wwa_ajax_create_response(){
             $user_id = intval(sanitize_text_field(wp_unslash($_POST["user_id"])));
             if($user_id <= 0){
                 wwa_add_log($res_id, "ajax_create_response: (ERROR)Wrong parameters, exit");
-                wwa_wp_die("Bad Request.");
+                wwa_wp_die("Bad Request.", $client_id);
             }
 
             if(wp_get_current_user()->ID !== $user_id){
                 if(!current_user_can("edit_user", $user_id)){
                     wwa_add_log($res_id, "ajax_create_response: (ERROR)No permission, exit");
-                    wwa_wp_die("Something went wrong.");
+                    wwa_wp_die("Something went wrong.", $client_id);
                 }
             }
         }
@@ -1193,19 +1193,19 @@ function wwa_ajax_auth(){
                 $user_id = intval(sanitize_text_field(wp_unslash($_POST["user_id"])));
                 if($user_id <= 0){
                     wwa_add_log($res_id, "ajax_auth_response: (ERROR)Wrong parameters, exit");
-                    wwa_wp_die("Bad Request.");
+                    wwa_wp_die("Bad Request.", $client_id);
                 }
 
                 if($user_info->ID !== $user_id){
                     if(!current_user_can("edit_user", $user_id)){
                         wwa_add_log($res_id, "ajax_auth_response: (ERROR)No permission, exit");
-                        wwa_wp_die("Something went wrong.");
+                        wwa_wp_die("Something went wrong.", $client_id);
                     }
                     $user_info = get_user_by('id', $user_id);
 
                     if($user_info === false){
                         wwa_add_log($res_id, "ajax_auth_response: (ERROR)Wrong user ID, exit");
-                        wwa_wp_die("Something went wrong.");
+                        wwa_wp_die("Something went wrong.", $client_id);
                     }
                 }
             }
@@ -1368,7 +1368,7 @@ function wwa_ajax_auth(){
 
                         if($user === false){
                             wwa_add_log($res_id, "ajax_auth_response: (ERROR)Wrong user ID, exit");
-                            wwa_wp_die("Something went wrong.");
+                            wwa_wp_die("Something went wrong.", $client_id);
                         }
 
                         $user_id = $user->ID;

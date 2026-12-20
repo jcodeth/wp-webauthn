@@ -26,6 +26,7 @@ function wwa_destroy_temp_val($client_id){
     wwa_delete_temp_val('pkcco_auth', $client_id);
     wwa_delete_temp_val('usernameless_auth', $client_id);
     wwa_delete_temp_val('auth_type', $client_id);
+    wwa_delete_temp_val('user_exist', $client_id);
 }
 
 // Destroy all transients before wp_die
